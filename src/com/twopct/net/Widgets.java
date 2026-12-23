@@ -21,6 +21,7 @@ final class Widgets {
     private Widgets() {}
 
     static final String ACT_FIX = "com.twopct.net.FIX";
+    static final String ACT_SPEED = "com.twopct.net.SPEED";
     static final String ACT_REFRESH = "com.twopct.net.REFRESH";
 
     static final int GREEN = 0xFF2ECC71, AMBER = 0xFFF5B041, RED = 0xFFE74C3C, BLUE = 0xFF3FA9F5,
@@ -122,13 +123,15 @@ final class Widgets {
         SharedPreferences p = prefs(c);
         RemoteViews v = new RemoteViews(c.getPackageName(), R.layout.widget_fix);
         boolean fixing = p.getBoolean("fixing", false);
-        v.setTextViewText(R.id.w_btn, fixing ? "FIXING..." : "FIX NETWORK");
+        v.setTextViewText(R.id.w_btn, fixing ? "WORKING..." : "FIX");
         String last = p.getString("last_fix", "");
         long t = p.getLong("last_fix_t", 0);
         if (last.isEmpty()) last = "Tap to diagnose and repair Ethernet";
         else last = last + "\n" + DateFormat.getTimeInstance(DateFormat.SHORT, Locale.getDefault()).format(new Date(t));
         v.setTextViewText(R.id.w_l1, last);
+        v.setTextViewText(R.id.w_btn2, fixing ? "WORKING..." : "SPEED UP");
         v.setOnClickPendingIntent(R.id.w_btn, fixing ? open(c) : bcast(c, ACT_FIX, 3));
+        v.setOnClickPendingIntent(R.id.w_btn2, fixing ? open(c) : bcast(c, ACT_SPEED, 4));
         v.setOnClickPendingIntent(R.id.w_root, open(c));
         return v;
     }
@@ -147,23 +150,24 @@ final class Widgets {
         } catch (Throwable ignored) { }
     }
 
-    static void startFix(Context ctx) {
+    static void startJob(Context ctx, String action) {
         Context c = ctx.getApplicationContext();
         JobScheduler js = (JobScheduler) c.getSystemService(Context.JOB_SCHEDULER_SERVICE);
         PersistableBundle b = new PersistableBundle();
-        b.putString("action", "fix");
+        b.putString("action", action);
+        int jid = "speed".equals(action) ? 4 : 2;
         prefs(c).edit().putBoolean("fixing", true).apply();
         updateAll(c);
         int r = JobScheduler.RESULT_FAILURE;
         try {
-            JobInfo.Builder jb = new JobInfo.Builder(2, new ComponentName(c, NetJob.class)).setExtras(b);
+            JobInfo.Builder jb = new JobInfo.Builder(jid, new ComponentName(c, NetJob.class)).setExtras(b);
             if (Build.VERSION.SDK_INT >= 31) jb.setExpedited(true);
             else jb.setOverrideDeadline(0);
             r = js.schedule(jb.build());
         } catch (Throwable ignored) { }
         if (r != JobScheduler.RESULT_SUCCESS) {
             try {
-                JobInfo.Builder jb = new JobInfo.Builder(2, new ComponentName(c, NetJob.class)).setExtras(b).setOverrideDeadline(0);
+                JobInfo.Builder jb = new JobInfo.Builder(jid, new ComponentName(c, NetJob.class)).setExtras(b).setOverrideDeadline(0);
                 r = js.schedule(jb.build());
             } catch (Throwable ignored) { }
         }

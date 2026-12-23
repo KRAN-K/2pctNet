@@ -9,7 +9,15 @@ import android.net.NetworkRequest;
 import android.net.wifi.WifiManager;
 import android.provider.Settings;
 
+import android.content.SharedPreferences;
 import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.DatagramPacket;
+import java.net.DatagramSocket;
+import java.net.InetSocketAddress;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
 import java.net.HttpURLConnection;
 import java.net.InetAddress;
 import java.net.URL;
@@ -321,6 +329,256 @@ final class Fixer {
         Diag d2 = diagnose(c, out);
         out.line("Result: " + d2.suggestion);
         return "Not fixed: " + d2.suggestion;
+    }
+
+    // ------------------------------------------------------------------ speed-ups
+
+    static final String[][] DNS = {
+        {"Cloudflare", "1.1.1.1", "one.one.one.one"},
+        {"Google", "8.8.8.8", "dns.google"},
+        {"Quad9", "9.9.9.9", "dns.quad9.net"},
+        {"OpenDNS", "208.67.222.222", "dns.opendns.com"}
+    };
+
+    private static byte[] dnsQuery(String name) {
+        java.io.ByteArrayOutputStream b = new java.io.ByteArrayOutputStream();
+        b.write(0x12); b.write(0x34); b.write(0x01); b.write(0x00);
+        b.write(0); b.write(1); b.write(0); b.write(0); b.write(0); b.write(0); b.write(0); b.write(0);
+        for (String part : name.split("\\.")) {
+            b.write(part.length());
+            for (int i = 0; i < part.length(); i++) b.write(part.charAt(i));
+        }
+        b.write(0); b.write(0); b.write(1); b.write(0); b.write(1);
+        return b.toByteArray();
+    }
+
+    /** Round-trip time of one DNS query to a resolver, in ms, or -1. */
+    static double dnsRtt(Network n, String ip) {
+        DatagramSocket s = null;
+        try {
+            s = new DatagramSocket();
+            if (n != null) n.bindSocket(s);
+            s.setSoTimeout(1500);
+            s.connect(new InetSocketAddress(InetAddress.getByName(ip), 53));
+            byte[] q = dnsQuery("www.google.com");
+            long t0 = System.nanoTime();
+            s.send(new DatagramPacket(q, q.length));
+            DatagramPacket p = new DatagramPacket(new byte[512], 512);
+            s.receive(p);
+            return (System.nanoTime() - t0) / 1e6;
+        } catch (Throwable t) {
+            return -1;
+        } finally {
+            if (s != null) s.close();
+        }
+    }
+
+    private static double median(String ip, Network n) {
+        List<Double> v = new ArrayList<Double>();
+        for (int i = 0; i < 5; i++) {
+            double d = dnsRtt(n, ip);
+            if (d >= 0) v.add(d);
+        }
+        if (v.size() < 3) return -1;
+        Collections.sort(v);
+        return v.get(v.size() / 2);
+    }
+
+    /** Times the current DNS servers against public ones. Returns {name, host, ms, currentMs} for the best public one, or null. */
+    static String[] dnsBenchmark(Context c, Out out) {
+        Network n = NetInfo.ethNet(c);
+        NetInfo.Eth e = NetInfo.eth(c, false);
+        out.line("DNS benchmark (median of 5 lookups each)...");
+        double cur = -1;
+        if (!e.dns.isEmpty()) {
+            for (String ip : e.dns.split("\n")) {
+                if (ip.indexOf(':') >= 0) continue;
+                double m = median(ip, n);
+                out.line(String.format(Locale.US, "  Current %-16s %s", ip, m < 0 ? "no answer" : String.format(Locale.US, "%.0f ms", m)));
+                if (m >= 0 && (cur < 0 || m < cur)) cur = m;
+            }
+        }
+        String[] best = null;
+        double bestMs = -1;
+        for (String[] d : DNS) {
+            double m = median(d[1], n);
+            out.line(String.format(Locale.US, "  %-10s %-16s %s", d[0], d[1], m < 0 ? "no answer" : String.format(Locale.US, "%.0f ms", m)));
+            if (m >= 0 && (bestMs < 0 || m < bestMs)) { bestMs = m; best = new String[]{d[0], d[2], String.valueOf(Math.round(m)), String.valueOf(Math.round(cur))}; }
+        }
+        if (best == null) { out.line("[ !! ] No public DNS answered. Port 53 may be blocked."); return null; }
+        if (cur >= 0 && bestMs >= cur * 0.85) out.line("[ OK ] Your current DNS is already about as fast as the best public one.");
+        else out.line("[ OK ] Fastest: " + best[0] + " (" + best[2] + " ms)" + (cur >= 0 ? " vs current " + best[3] + " ms" : ""));
+        return best;
+    }
+
+    static boolean canSetDns(Context c) {
+        return c.checkSelfPermission("android.permission.WRITE_SECURE_SETTINGS") == PackageManager.PERMISSION_GRANTED || Sys.hasRoot();
+    }
+
+    private static boolean putDns(Context c, String mode, String host) {
+        if (c.checkSelfPermission("android.permission.WRITE_SECURE_SETTINGS") == PackageManager.PERMISSION_GRANTED) {
+            try {
+                if (host != null) Settings.Global.putString(c.getContentResolver(), "private_dns_specifier", host);
+                Settings.Global.putString(c.getContentResolver(), "private_dns_mode", mode);
+                return true;
+            } catch (Throwable ignored) { }
+        }
+        if (Sys.hasRoot()) {
+            String cmd = (host != null ? "settings put global private_dns_specifier " + host + "; " : "") + "settings put global private_dns_mode " + mode;
+            Sys.su(cmd, 6000);
+            return true;
+        }
+        return false;
+    }
+
+    /** Switch the system to encrypted DNS with a fast provider; reverts itself if names stop resolving. */
+    static boolean applyDns(Context ctx, String host, Out out) {
+        Context c = ctx.getApplicationContext();
+        boolean known = false;
+        for (String[] d : DNS) if (d[2].equals(host)) known = true;
+        if (!known) { out.line("[ !! ] Unknown DNS provider"); return false; }
+        if (!putDns(c, "hostname", host)) {
+            out.line("[ !! ] Changing DNS needs a one-time ADB grant (or root):");
+            out.line("       adb shell pm grant com.twopct.net android.permission.WRITE_SECURE_SETTINGS");
+            return false;
+        }
+        sleep(2500);
+        if (dnsCheck(NetInfo.ethNet(c)) || dnsCheck(null)) {
+            out.line("[ OK ] Private DNS set to " + host);
+            return true;
+        }
+        putDns(c, "opportunistic", null);
+        out.line("[ !! ] Names stopped resolving (port 853 blocked?), reverted to automatic DNS.");
+        return false;
+    }
+
+    static boolean resetDns(Context ctx, Out out) {
+        if (putDns(ctx.getApplicationContext(), "opportunistic", null)) { out.line("[ OK ] DNS back to automatic"); return true; }
+        out.line("[ !! ] Needs the ADB grant or root (see Flush DNS).");
+        return false;
+    }
+
+    /** Root only: kernel TCP settings that help throughput. They reset at reboot. */
+    static boolean boost(Context c, Out out) {
+        if (!Sys.hasRoot()) { out.line("[ !! ] TCP boost needs root (su). Skipped."); return false; }
+        NetInfo.Eth e = NetInfo.eth(c, false);
+        String q = e.iface.matches("[A-Za-z0-9_.-]+") && !e.iface.isEmpty() ? "ip link set " + e.iface + " txqueuelen 1000; " : "";
+        String cmd = "if grep -qw bbr /proc/sys/net/ipv4/tcp_available_congestion_control 2>/dev/null; then echo bbr > /proc/sys/net/ipv4/tcp_congestion_control; fi; "
+                + "echo 4194304 > /proc/sys/net/core/rmem_max; echo 4194304 > /proc/sys/net/core/wmem_max; "
+                + "echo '4096 131072 4194304' > /proc/sys/net/ipv4/tcp_rmem; echo '4096 65536 4194304' > /proc/sys/net/ipv4/tcp_wmem; "
+                + q + "echo congestion=$(cat /proc/sys/net/ipv4/tcp_congestion_control)";
+        Sys.Result r = Sys.su(cmd, 8000);
+        out.line("[ OK ] TCP buffers raised. " + shorten(r.out) + " (resets at reboot)");
+        return true;
+    }
+
+    static double uploadTest(Network n, Out out) {
+        HttpURLConnection h = null;
+        try {
+            URL u = new URL("https://speed.cloudflare.com/__up");
+            h = (HttpURLConnection) (n != null ? n.openConnection(u) : u.openConnection());
+            h.setDoOutput(true);
+            h.setRequestMethod("POST");
+            h.setConnectTimeout(6000);
+            h.setReadTimeout(20000);
+            int size = 6 * 1024 * 1024;
+            h.setFixedLengthStreamingMode(size);
+            byte[] buf = new byte[65536];
+            long t0 = System.nanoTime();
+            OutputStream os = h.getOutputStream();
+            int sent = 0;
+            while (sent < size) {
+                int k = Math.min(buf.length, size - sent);
+                os.write(buf, 0, k);
+                sent += k;
+            }
+            os.flush();
+            h.getResponseCode();
+            double mbps = size * 8.0 / ((System.nanoTime() - t0) / 1e9) / 1e6;
+            out.line(String.format(Locale.US, "[ OK ] Upload: %.1f Mbps", mbps));
+            return mbps;
+        } catch (Throwable t) {
+            out.line("[ !! ] Upload test failed: " + t.getMessage());
+            return -1;
+        } finally {
+            if (h != null) h.disconnect();
+        }
+    }
+
+    /** Download + upload + latency under load (bufferbloat). Returns a one-line summary. */
+    static String fullSpeedTest(Context c, Out out) {
+        Network n = NetInfo.ethNet(c);
+        final String iface = NetInfo.eth(c, false).iface;
+        double idle = 0; int k = 0;
+        for (int i = 0; i < 4; i++) { double m = NetInfo.pingOnce(iface, "1.1.1.1"); if (m >= 0) { idle += m; k++; } }
+        idle = k > 0 ? idle / k : -1;
+        final List<Double> loaded = Collections.synchronizedList(new ArrayList<Double>());
+        final boolean[] stop = {false};
+        Thread t = new Thread(new Runnable() {
+            @Override public void run() {
+                while (!stop[0]) {
+                    double m = NetInfo.pingOnce(iface, "1.1.1.1");
+                    if (m >= 0) loaded.add(m);
+                    sleep(150);
+                }
+            }
+        });
+        t.start();
+        double down = speedTest(c, out);
+        stop[0] = true;
+        double up = uploadTest(n, out);
+        double load = 0;
+        synchronized (loaded) { for (double d : loaded) load += d; if (!loaded.isEmpty()) load /= loaded.size(); else load = -1; }
+        StringBuilder sb = new StringBuilder();
+        sb.append(down < 0 ? "down n/a" : String.format(Locale.US, "down %.0f Mbps", down));
+        sb.append(up < 0 ? ", up n/a" : String.format(Locale.US, ", up %.0f Mbps", up));
+        if (idle >= 0 && load >= 0) {
+            double extra = load - idle;
+            String g = extra < 30 ? "good" : extra < 100 ? "some bufferbloat" : "heavy bufferbloat";
+            out.line(String.format(Locale.US, "Latency idle %.0f ms, under load %.0f ms (+%.0f ms): %s", idle, load, extra, g));
+            if (extra >= 100) out.line("[ !! ] Big latency under load: enable SQM / Smart Queue (fq_codel or CAKE) on the router to fix lag while downloading.");
+            sb.append(String.format(Locale.US, ", +%.0f ms under load", extra));
+        }
+        return sb.toString();
+    }
+
+    /** One click: faster DNS, TCP boost (root), then measure. */
+    static String speedUp(Context ctx, Out out) {
+        Context c = ctx.getApplicationContext();
+        Sys.rootCache = null;
+        out.line("=== Speed up ===");
+        String[] b = dnsBenchmark(c, out);
+        if (b != null) {
+            double best = Double.parseDouble(b[2]), cur = Double.parseDouble(b[3]);
+            if (cur < 0 || best < cur * 0.85) {
+                if (canSetDns(c)) applyDns(c, b[1], out);
+                else out.line("[ !! ] Faster DNS found (" + b[0] + "), but changing it needs the ADB grant:\n       adb shell pm grant com.twopct.net android.permission.WRITE_SECURE_SETTINGS");
+            }
+        }
+        boost(c, out);
+        String res = fullSpeedTest(c, out);
+        return res;
+    }
+
+    /** Called from the periodic job when Auto-heal is on. Returns a result, or null if nothing was needed. */
+    static String autoHeal(Context ctx) {
+        Context c = ctx.getApplicationContext();
+        NetInfo.Eth e = NetInfo.eth(c, false);
+        if (!e.present || !e.linkUp) return null;
+        if (e.hasNetwork && e.validated) return null;
+        SharedPreferences p = Widgets.prefs(c);
+        long now = System.currentTimeMillis();
+        if (now - p.getLong("heal_t", 0) < 20 * 60 * 1000L) return null;
+        p.edit().putLong("heal_t", now).apply();
+        final StringBuilder sb = new StringBuilder();
+        Out o = new Out() { @Override public void line(String s) { sb.append(s).append('\n'); } };
+        wake(c, o);
+        revalidate(c, o);
+        boolean ok = quickOk(c);
+        if (!ok && Sys.hasRoot()) { cycleLink(c, o); flushDns(c, o); sleep(2500); ok = quickOk(c); }
+        String res = "Auto-heal: " + (ok ? "connection restored" : "could not fix");
+        p.edit().putString("last_fix", res).putString("last_fix_log", sb.toString()).putLong("last_fix_t", System.currentTimeMillis()).apply();
+        return res;
     }
 
     private static String shorten(String s) {

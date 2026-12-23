@@ -10,7 +10,11 @@ public class ActionReceiver extends BroadcastReceiver {
         final Context app = context.getApplicationContext();
         String a = intent.getAction();
         if (Widgets.ACT_FIX.equals(a)) {
-            Widgets.startFix(app);
+            Widgets.startJob(app, "fix");
+            return;
+        }
+        if (Widgets.ACT_SPEED.equals(a)) {
+            Widgets.startJob(app, "speed");
             return;
         }
         final PendingResult pr = goAsync();

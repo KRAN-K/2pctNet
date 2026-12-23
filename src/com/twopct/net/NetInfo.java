@@ -398,6 +398,7 @@ final class NetInfo {
         String ssid = "", bssid = "", standard = "", band = "", ip = "", gateway = "", dns = "", security = "";
         int rssi = -127, level, percent, linkMbps = -1, txMbps = -1, rxMbps = -1, freq, channel, sameChannel;
         List<Scan> nearby = new ArrayList<Scan>();
+        String advice = "";
 
         String signalText() {
             if (!connected) return "not connected";
@@ -516,7 +517,37 @@ final class NetInfo {
                 w.needsLocation = true;
             }
         } catch (Throwable ignored) { }
+        advise(w);
         return w;
+    }
+
+    static void advise(Wifi w) {
+        if (!w.connected) return;
+        StringBuilder sb = new StringBuilder();
+        if (w.rssi <= -75) sb.append("Weak signal: move closer, or use Ethernet. ");
+        if ("2.4 GHz".equals(w.band)) {
+            for (Scan s : w.nearby) {
+                if (!w.ssid.isEmpty() && s.ssid.equals(w.ssid) && s.freq >= 5000) {
+                    sb.append("This network also broadcasts on 5 GHz (ch ").append(s.channel).append("): switch to it for more speed. ");
+                    break;
+                }
+            }
+            int[] load = new int[3];
+            for (Scan s : w.nearby) {
+                if (s.freq < 3000) load[s.channel <= 3 ? 0 : s.channel <= 8 ? 1 : 2] += Math.max(1, s.rssi + 100);
+            }
+            int cur = w.channel <= 3 ? 0 : w.channel <= 8 ? 1 : 2;
+            int best = 0;
+            for (int i = 1; i < 3; i++) if (load[i] < load[best]) best = i;
+            int[] chs = {1, 6, 11};
+            if (best != cur && load[best] * 10 < load[cur] * 7) {
+                sb.append("Channel ").append(chs[best]).append(" is much quieter than yours: change it in the router. ");
+            }
+        } else if (w.sameChannel >= 4) {
+            sb.append("Crowded channel (").append(w.sameChannel).append(" other APs): pick another channel in the router. ");
+        }
+        if (sb.length() == 0) sb.append(w.level >= 3 ? "Wi-Fi looks healthy." : "Signal is only fair: a closer spot or 5 GHz would help.");
+        w.advice = sb.toString().trim();
     }
 
     static String secOf(String caps) {

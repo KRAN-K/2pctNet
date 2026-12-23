@@ -52,7 +52,7 @@ public class MainActivity extends Activity {
     private final View[] pages = new View[3];
     private final Button[] tabBtns = new Button[3];
 
-    private TextView ethHdr, ethSub, ethScore, poeNote, wifiHdr, wifiSub, logView, speedRes;
+    private TextView wifiAdvice, ethHdr, ethSub, ethScore, poeNote, wifiHdr, wifiSub, logView, speedRes;
     private ProgressBar ethBar, wifiBar;
     private LinearLayout nearbyBox;
     private Button permBtn;
@@ -465,6 +465,12 @@ public class MainActivity extends Activity {
         col.addView(c);
 
         c = card();
+        section(c, "Advice");
+        wifiAdvice = text("", 13, TXT, false);
+        c.addView(wifiAdvice);
+        col.addView(c);
+
+        c = card();
         section(c, "Nearby networks");
         nearbyBox = new LinearLayout(this);
         nearbyBox.setOrientation(LinearLayout.VERTICAL);
@@ -504,6 +510,7 @@ public class MainActivity extends Activity {
         set("w.def", !w.connected ? "-" : w.isDefault ? "Wi-Fi is default" : "Another network is default", MUTED);
         set("w.crowd", !w.connected ? "-" : w.sameChannel + (w.sameChannel >= 4 ? "  (crowded)" : ""), w.sameChannel >= 4 ? AMBER : TXT);
 
+        wifiAdvice.setText(w.advice.isEmpty() ? "-" : w.advice);
         nearbyBox.removeAllViews();
         if (w.nearby.isEmpty()) {
             nearbyBox.addView(text(hasLoc() ? "No scan results yet (Android limits scans). Pull again in 30 s." : "Allow Location to list nearby networks.", 13, MUTED, false));
@@ -520,7 +527,9 @@ public class MainActivity extends Activity {
 
     // ------------------------------------------------------------------ Fix-It tab
 
-    private static final int T_FIX = 1, T_DIAG = 2, T_WAKE = 3, T_REVAL = 4, T_DNS = 5, T_RESET = 6, T_SPEED = 7;
+    private static final int T_FIX = 1, T_DIAG = 2, T_WAKE = 3, T_REVAL = 4, T_DNS = 5, T_RESET = 6, T_SPEED = 7,
+            T_SPEEDUP = 8, T_DNSBENCH = 9, T_DNSAPPLY = 10, T_DNSRESET = 11, T_BOOST = 12;
+    private String bestDnsHost;
 
     private Button taskBtn(String label, int color, final int what) {
         return btn(label, color, new View.OnClickListener() {
@@ -536,11 +545,30 @@ public class MainActivity extends Activity {
         go.setPadding(dp(8), dp(18), dp(8), dp(18));
         pair(col, go, null);
 
+        Button su = taskBtn("SPEED UP  (DNS + boost + test)", BTN_ON, T_SPEEDUP);
+        su.setTextSize(16);
+        su.setPadding(dp(8), dp(14), dp(8), dp(14));
+        pair(col, su, null);
+
         pair(col, taskBtn("Diagnose", BTN, T_DIAG), taskBtn("Wake Ethernet", BTN, T_WAKE));
         pair(col, taskBtn("Re-validate connection", BTN, T_REVAL), taskBtn("Flush DNS", BTN, T_DNS));
         pair(col, taskBtn("Reset Ethernet link (root)", BTN, T_RESET), btn("Prefer wired (Wi-Fi off)", BTN, new View.OnClickListener() {
             @Override public void onClick(View v) { preferWired(); }
         }));
+        pair(col, taskBtn("DNS benchmark", BTN, T_DNSBENCH), taskBtn("Use fastest DNS", BTN, T_DNSAPPLY));
+        pair(col, taskBtn("DNS back to automatic", BTN, T_DNSRESET), taskBtn("TCP boost (root)", BTN, T_BOOST));
+        final Button heal = btn("", BTN, null);
+        heal.setText(Widgets.prefs(this).getBoolean("autoheal", false) ? "Auto-heal: ON" : "Auto-heal: OFF");
+        heal.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                boolean on = !Widgets.prefs(MainActivity.this).getBoolean("autoheal", false);
+                Widgets.prefs(MainActivity.this).edit().putBoolean("autoheal", on).apply();
+                heal.setText(on ? "Auto-heal: ON" : "Auto-heal: OFF");
+                Widgets.schedule(MainActivity.this);
+                toast(on ? "Every ~15 min: if Ethernet has no internet, it will wake, re-validate and reset it" : "Auto-heal off");
+            }
+        });
+        pair(col, heal, null);
         pair(col, btn("Ethernet settings", BTN, new View.OnClickListener() {
             @Override public void onClick(View v) { openEthSettings(); }
         }), taskBtn("Speed test", BTN, T_SPEED));
@@ -615,14 +643,31 @@ public class MainActivity extends Activity {
                 case T_DNS: Fixer.flushDns(this, logOut); break;
                 case T_RESET: Fixer.cycleLink(this, logOut); break;
                 case T_SPEED: {
-                    final double m = Fixer.speedTest(this, logOut);
-                    ui.post(new Runnable() {
-                        @Override public void run() {
-                            speedRes.setText(m < 0 ? "Speed test failed" : String.format(Locale.US, "Last speed test: %.1f Mbps down", m));
-                        }
-                    });
+                    showSpeed(Fixer.fullSpeedTest(this, logOut));
                     break;
                 }
+                case T_SPEEDUP: {
+                    String r = Fixer.speedUp(this, logOut);
+                    showSpeed(r);
+                    log(">> " + r);
+                    toast(r);
+                    break;
+                }
+                case T_DNSBENCH: {
+                    String[] b = Fixer.dnsBenchmark(this, logOut);
+                    if (b != null) bestDnsHost = b[1];
+                    break;
+                }
+                case T_DNSAPPLY: {
+                    if (bestDnsHost == null) {
+                        String[] b = Fixer.dnsBenchmark(this, logOut);
+                        if (b != null) bestDnsHost = b[1];
+                    }
+                    if (bestDnsHost != null) Fixer.applyDns(this, bestDnsHost, logOut);
+                    break;
+                }
+                case T_DNSRESET: Fixer.resetDns(this, logOut); break;
+                case T_BOOST: Fixer.boost(this, logOut); break;
                 default: break;
             }
         } catch (Throwable e) {
@@ -634,6 +679,12 @@ public class MainActivity extends Activity {
     }
 
     private void runSpeed() { runTask(T_SPEED); }
+
+    private void showSpeed(final String r) {
+        ui.post(new Runnable() {
+            @Override public void run() { speedRes.setText("Last speed test: " + r); }
+        });
+    }
 
     private void preferWired() {
         select(2);
